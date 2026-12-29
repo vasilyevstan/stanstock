@@ -1,8 +1,9 @@
 """Pure fixed-model terminal-frequency classification for price projections.
 
 These are shares of the existing deterministic FHS paths, not estimates of
-real-world event probabilities.  The classifier deliberately operates on
-terminal *log* returns, so the event boundaries have one stable representation.
+real-world event probabilities. New reports use native log1p. For replay,
+the v1 method digest identifies the exact binary64 log boundaries used by
+the producer, including the one-ULP difference between Darwin and glibc.
 """
 
 from __future__ import annotations
@@ -22,6 +23,24 @@ LOSS_LOG_THRESHOLD = 0.0
 FLAT_UPPER_LOG_THRESHOLD = math.log1p(0.20)
 LARGE_LOSS_LOG_THRESHOLD = math.log1p(-0.20)
 _BUCKET_ORDER = ("loss", "flat_to_20", "above_20")
+
+
+@dataclass(frozen=True, slots=True)
+class FrequencyThresholds:
+    flat_upper: float
+    large_loss: float
+
+
+def native_thresholds() -> FrequencyThresholds:
+    return FrequencyThresholds(FLAT_UPPER_LOG_THRESHOLD, LARGE_LOSS_LOG_THRESHOLD)
+
+
+# Only these two literal pairs are historical v1 identities. Neither the
+# reader's libm nor a tolerance around its result defines the accepted set.
+_V1_THRESHOLDS = tuple(
+    FrequencyThresholds(float.fromhex(upper), float.fromhex("-0x1.c8ff7c79a9a22p-3"))
+    for upper in ("0x1.7565011e49676p-3", "0x1.7565011e49677p-3")
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,9 +79,11 @@ class DisplayShare:
     label: str
 
 
-def method_identity_sha256() -> str:
+def method_identity_sha256(thresholds: FrequencyThresholds | None = None) -> str:
     """Hash the literal method and tie rules rather than a copied claim."""
 
+    if thresholds is None:
+        thresholds = native_thresholds()
     payload = {
         "domain": _METHOD_DOMAIN,
         "schema": FREQUENCY_SCHEMA,
@@ -71,14 +92,23 @@ def method_identity_sha256() -> str:
         "classification_space": "terminal_log_return",
         "events": {
             "loss": "log_return < 0.0",
-            "flat_to_20": f"0.0 <= log_return <= {FLAT_UPPER_LOG_THRESHOLD.hex()}",
-            "above_20": f"log_return > {FLAT_UPPER_LOG_THRESHOLD.hex()}",
-            "large_loss": f"log_return < {LARGE_LOSS_LOG_THRESHOLD.hex()}",
+            "flat_to_20": f"0.0 <= log_return <= {thresholds.flat_upper.hex()}",
+            "above_20": f"log_return > {thresholds.flat_upper.hex()}",
+            "large_loss": f"log_return < {thresholds.large_loss.hex()}",
         },
     }
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
+
+
+def thresholds_for_method(identity: object) -> FrequencyThresholds:
+    """Resolve an exact v1 digest, never thresholds supplied by a report."""
+    if isinstance(identity, str):
+        for thresholds in _V1_THRESHOLDS:
+            if identity == method_identity_sha256(thresholds):
+                return thresholds
+    raise ValueError("Frequency method identity is invalid")
 
 
 def classify_terminal_log_returns(
@@ -89,6 +119,7 @@ def classify_terminal_log_returns(
     path_count: int,
     zero_drift_logs: npt.NDArray[np.float64],
     insufficiency_reason: str | None = None,
+    thresholds: FrequencyThresholds | None = None,
 ) -> HorizonFrequencies:
     """Classify every path or withhold the whole horizon.
 
@@ -122,25 +153,27 @@ def classify_terminal_log_returns(
             zero_drift_counts=None,
             insufficiency_reason="frequency_terminal_logs_invalid",
         )
+    if thresholds is None:
+        thresholds = native_thresholds()
     return HorizonFrequencies(
         horizon=horizon,
         sessions=sessions,
         path_count=path_count,
-        counts=_counts(terminal_logs),
-        zero_drift_counts=_counts(zero_drift_logs),
+        counts=_counts(terminal_logs, thresholds),
+        zero_drift_counts=_counts(zero_drift_logs, thresholds),
         insufficiency_reason=None,
     )
 
 
-def _counts(values: npt.NDArray[np.float64]) -> BucketCounts:
+def _counts(values: npt.NDArray[np.float64], thresholds: FrequencyThresholds) -> BucketCounts:
     loss = values < LOSS_LOG_THRESHOLD
-    flat = (values >= LOSS_LOG_THRESHOLD) & (values <= FLAT_UPPER_LOG_THRESHOLD)
-    above = values > FLAT_UPPER_LOG_THRESHOLD
+    flat = (values >= LOSS_LOG_THRESHOLD) & (values <= thresholds.flat_upper)
+    above = values > thresholds.flat_upper
     return BucketCounts(
         loss=int(np.count_nonzero(loss)),
         flat_to_20=int(np.count_nonzero(flat)),
         above_20=int(np.count_nonzero(above)),
-        large_loss=int(np.count_nonzero(values < LARGE_LOSS_LOG_THRESHOLD)),
+        large_loss=int(np.count_nonzero(values < thresholds.large_loss)),
     )
 
 

@@ -8,9 +8,46 @@ import pytest
 from stanstock.research.price_product import projection_from_terminal_logs
 from stanstock.research.price_product_frequencies import (
     BucketCounts,
+    FrequencyThresholds,
     classify_terminal_log_returns,
     display_shares,
+    method_identity_sha256,
+    native_thresholds,
+    thresholds_for_method,
 )
+
+
+@pytest.mark.parametrize("upper_hex", ("0x1.7565011e49676p-3", "0x1.7565011e49677p-3"))
+def test_replay_keeps_exact_ties_and_adjacent_binary64_values_for_both_series(upper_hex):
+    upper = float.fromhex(upper_hex)
+    lower = float.fromhex("-0x1.c8ff7c79a9a22p-3")
+    thresholds = FrequencyThresholds(upper, lower)
+    assert thresholds_for_method(method_identity_sha256(thresholds)) == thresholds
+    assert native_thresholds() == FrequencyThresholds(math.log1p(0.20), math.log1p(-0.20))
+    values = np.asarray(
+        [
+            value
+            for tie in (lower, 0.0, upper)
+            for value in (math.nextafter(tie, -math.inf), tie, math.nextafter(tie, math.inf))
+        ]
+    )
+    result = classify_terminal_log_returns(
+        values,
+        horizon="6m",
+        sessions=126,
+        path_count=9,
+        zero_drift_logs=values[::-1],
+        thresholds=thresholds,
+    )
+    assert result.counts == result.zero_drift_counts == BucketCounts(4, 4, 1, 1)
+
+
+def test_method_does_not_admit_a_neighboring_loss_threshold():
+    changed = FrequencyThresholds(
+        float.fromhex("0x1.7565011e49677p-3"), float.fromhex("-0x1.c8ff7c79a9a23p-3")
+    )
+    with pytest.raises(ValueError, match="method identity"):
+        thresholds_for_method(method_identity_sha256(changed))
 
 
 def test_log_thresholds_are_exhaustive_and_keep_zero_and_twenty_percent_in_middle() -> None:

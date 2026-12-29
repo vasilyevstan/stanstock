@@ -3,6 +3,9 @@
 Registration is intentionally the only producer: callers provide an immutable
 run and an asset store, never counts or a report.  HTTP readers only validate
 registered bytes and their bindings; they do not replay simulations.
+The registry, document and every horizon must agree on one recognized v1
+frequency method. Offline verification reuses that method for both drift
+series without changing native issuance or rewriting historical evidence.
 """
 
 from __future__ import annotations
@@ -63,9 +66,11 @@ from stanstock.research.price_product_frequencies import (
     FREQUENCY_METHOD_VERSION,
     FREQUENCY_SCHEMA,
     BucketCounts,
+    FrequencyThresholds,
     HorizonFrequencies,
     classify_terminal_log_returns,
     method_identity_sha256,
+    thresholds_for_method,
 )
 from stanstock.research.price_product_study import load_price_product_sources
 from stanstock.research.product_pipeline import _jsonable, verify_price_product_output
@@ -380,6 +385,7 @@ def verify_registered_product_frequencies(*, run: AnalysisRun, store: AssetStore
             store=store,
             derivation_source=_derivation_source(document),
             execution_revision=_execution_revision(document),
+            thresholds=thresholds_for_method(document["method_identity_sha256"]),
         ),
         derived_at=_datetime_value(document, "derived_at"),
     )
@@ -401,10 +407,14 @@ def _derive_document(
     store: AssetStore,
     derivation_source: Literal["manual_backfill", "scheduled_stage"],
     execution_revision: str,
+    thresholds: FrequencyThresholds | None = None,
 ) -> dict[str, Any]:
     """Recreate every count from independently verified immutable inputs."""
 
     _verify_source(run, store=store)
+    if thresholds is None:
+        # Do not publish an immutable report that our own reader would reject.
+        thresholds = thresholds_for_method(method_identity_sha256())
     config = load_price_product_config()
     contract, config_hash = _binding(run)
     loaded: tuple[_LoadedStudySource | VerifiedForecastSource, ...]
@@ -419,7 +429,8 @@ def _derive_document(
             run=run, store=store, config=config, requested_listing_ids=()
         )
     rows = [
-        _derive_listing(source=source, run=run, config=config, store=store) for source in loaded
+        _derive_listing(source=source, config=config, store=store, thresholds=thresholds)
+        for source in loaded
     ]
     rows.sort(key=lambda item: item["listing_id"])
     if not rows:
@@ -431,7 +442,7 @@ def _derive_document(
         "schema": FREQUENCY_SCHEMA,
         "contract": contract,
         "method_version": FREQUENCY_METHOD_VERSION,
-        "method_identity_sha256": method_identity_sha256(),
+        "method_identity_sha256": method_identity_sha256(thresholds),
         "product_version": run.config_version,
         "config_hash": config_hash,
         "path_count": config.simulation.production_paths,
@@ -496,13 +507,14 @@ def _metadata(
     run: AnalysisRun,
     derived_at: datetime,
     logical_sha256: str,
+    thresholds: FrequencyThresholds | None = None,
 ) -> dict[str, object]:
     contract, config_hash = _binding(run)
     return {
         "contract": contract,
         "frequency_schema": FREQUENCY_SCHEMA,
         "method_version": FREQUENCY_METHOD_VERSION,
-        "method_identity_sha256": method_identity_sha256(),
+        "method_identity_sha256": method_identity_sha256(thresholds),
         "product_version": run.config_version,
         "config_hash": config_hash,
         "source_run_id": str(run.id),
@@ -519,7 +531,7 @@ def _metadata(
 
 
 def _derive_listing(
-    *, source: Any, run: AnalysisRun, config: PriceProductConfig, store: AssetStore
+    *, source: Any, config: PriceProductConfig, store: AssetStore, thresholds: FrequencyThresholds
 ) -> dict[str, Any]:
     product_input = source.selection.product_input
     input_hash = complete_input_hash(product_input)
@@ -603,6 +615,7 @@ def _derive_listing(
                 path_count=simulation.production_paths,
                 zero_drift_logs=terminals.zero_drift[index],
                 insufficiency_reason=projected.insufficiency_reason,
+                thresholds=thresholds,
             )
         )
         rows.append(
@@ -613,6 +626,7 @@ def _derive_listing(
                 source=source,
                 projected=projected,
                 projection_payload=projected_payload,
+                thresholds=thresholds,
             )
         )
     return {"listing_id": str(product_input.listing_id), "horizons": rows}
@@ -626,6 +640,7 @@ def _frequency_row(
     source: Any,
     projected: Any,
     projection_payload: dict[str, Any],
+    thresholds: FrequencyThresholds,
 ) -> dict[str, Any]:
     row = {
         "horizon": frequency.horizon,
@@ -639,7 +654,7 @@ def _frequency_row(
         "input_hash": input_hash,
         "seed": seed,
         "effective_config_hash": PRODUCT_EFFECTIVE_CONFIG_HASH,
-        "method_identity_sha256": method_identity_sha256(),
+        "method_identity_sha256": method_identity_sha256(thresholds),
         "source_assets": source.selection.source_assets,
     }
     if source.analysis.run.config_version == V2_PRODUCT_VERSION:
@@ -778,16 +793,13 @@ def _validate_registered_asset(
 ) -> dict[str, Any]:
     payload = read_checksummed_bytes(store, asset)
     try:
-        document = (
-            strict_json(payload)
-            if expected_run.config_version == V2_PRODUCT_VERSION
-            else json.loads(payload)
-        )
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        document = strict_json(payload)
+    except ValueError as exc:
         raise ValueError("Frequency evidence bytes are malformed") from exc
     if not isinstance(document, dict):
         raise ValueError("Frequency evidence document is malformed")
     _validate_document_shape(document)
+    thresholds = thresholds_for_method(document["method_identity_sha256"])
     derived_at = _datetime_value(document, "derived_at")
     _require_publication_time(run=expected_run, derived_at=derived_at)
     if decision_time is not None and asset.available_at > decision_time:
@@ -807,6 +819,7 @@ def _validate_registered_asset(
             run=expected_run,
             derived_at=derived_at,
             logical_sha256=_logical_sha256(document),
+            thresholds=thresholds,
         )
     ):
         raise ValueError("Frequency evidence metadata does not bind its document")
@@ -814,7 +827,6 @@ def _validate_registered_asset(
         document.get("schema") != FREQUENCY_SCHEMA
         or document.get("contract") != contract
         or document.get("method_version") != FREQUENCY_METHOD_VERSION
-        or document.get("method_identity_sha256") != method_identity_sha256()
         or document.get("product_version") != expected_run.config_version
         or document.get("config_hash") != config_hash
         or document["source_run"]["id"] != str(expected_run.id)
@@ -887,7 +899,7 @@ def _verify_reader_row_bindings(
             )
             or raw.get("source_assets") != prediction.source_assets
             or raw.get("effective_config_hash") != PRODUCT_EFFECTIVE_CONFIG_HASH
-            or raw.get("method_identity_sha256") != method_identity_sha256()
+            or raw.get("method_identity_sha256") != document["method_identity_sha256"]
             or item.ledger_returns != _prediction_triplet(prediction)
             or document.get("source_provider") != prediction.price_provider
         ):
@@ -902,6 +914,8 @@ def _verify_reader_row_bindings(
 
 
 def _read_document(document: Mapping[str, Any]) -> ProductFrequencyRead:
+    method = document.get("method_identity_sha256")
+    thresholds_for_method(method)
     source_run = document.get("source_run")
     rows = document.get("rows")
     path_count = document.get("path_count")
@@ -941,7 +955,7 @@ def _read_document(document: Mapping[str, Any]) -> ProductFrequencyRead:
                 or len(raw["input_hash"]) != 64
                 or type(raw.get("seed")) is not int
                 or raw.get("effective_config_hash") != PRODUCT_EFFECTIVE_CONFIG_HASH
-                or raw.get("method_identity_sha256") != method_identity_sha256()
+                or raw.get("method_identity_sha256") != method
                 or not isinstance(raw.get("source_assets"), list)
                 or len(raw["source_assets"]) != 4
             ):

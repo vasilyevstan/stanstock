@@ -18,6 +18,7 @@ from stanstock.data import research_product_demo
 from stanstock.data.assets import AssetStore
 from stanstock.data.models import DataAsset, Listing
 from stanstock.data.research_product_demo import execute_demo_product_refresh
+from stanstock.research import price_product_frequencies as frequencies
 from stanstock.research import product_frequency_evidence as evidence
 from stanstock.research import product_reader
 from stanstock.research.models import AnalysisRun
@@ -32,6 +33,11 @@ from stanstock.research.product_pipeline import CALCULATION_ARTIFACT_KIND
 from stanstock.research.product_reader import read_research_product
 
 pytestmark = pytest.mark.django_db
+
+GLIBC_UPPER = float.fromhex("0x1.7565011e49676p-3")
+DARWIN_UPPER = float.fromhex("0x1.7565011e49677p-3")
+GLIBC_METHOD = "52eb840c119722b8514ed7e7fdd2cc36d1d8707c2cd7b90d83a88fc470f97eab"
+DARWIN_METHOD = "42aeb120143059f23ea8939de33f3f633f9793987dca814715c6b626cea9ab0f"
 
 
 @pytest.fixture
@@ -54,13 +60,19 @@ def registered_demo(source_demo):
     return source_demo
 
 
-def _logical_document(run, store):
+def _logical_document(run, store, *, thresholds=None):
     return evidence._derive_document(
-        run=run, store=store, derivation_source="manual_backfill", execution_revision="fixture"
+        run=run,
+        store=store,
+        derivation_source="manual_backfill",
+        execution_revision="fixture",
+        thresholds=thresholds,
     )
 
 
-def _plant_report(run, store, logical, *, metadata_changes=None, asset_changes=None):
+def _plant_report(
+    run, store, logical, *, metadata_changes=None, asset_changes=None, duplicate_method=None
+):
     """Model a forged trusted registry without bypassing either reader or verifier."""
     published_at = timezone.now()
     document = evidence._published_document(logical, derived_at=published_at)
@@ -71,9 +83,10 @@ def _plant_report(run, store, logical, *, metadata_changes=None, asset_changes=N
         logical_sha256=evidence._logical_sha256(document),
     )
     metadata.update(metadata_changes or {})
-    stored = store.write_bytes(
-        "synthetic/forged-frequency.json", evidence._canonical_bytes(document)
-    )
+    payload = evidence._canonical_bytes(document)
+    if duplicate_method is not None:
+        payload = b'{"method_identity_sha256":"' + duplicate_method.encode() + b'",' + payload[1:]
+    stored = store.write_bytes("synthetic/forged-frequency.json", payload)
     arguments = {
         "provider": "stanstock",
         "kind": FREQUENCY_EVIDENCE_KIND,
@@ -96,6 +109,118 @@ def _assert_report_rejected(user, run, store):
     assert not result.available
     with pytest.raises((ValueError, RefreshVerificationError)):
         verify_registered_product_frequencies(run=run, store=store)
+
+
+def test_unknown_native_method_cannot_publish_an_unreadable_report(source_demo, monkeypatch):
+    _, store = source_demo
+    monkeypatch.setattr(
+        frequencies, "FLAT_UPPER_LOG_THRESHOLD", float.fromhex("0x1.7565011e49678p-3")
+    )
+    write = Mock(side_effect=AssertionError("Unsupported method must not write evidence"))
+    monkeypatch.setattr(store, "write_bytes", write)
+    with pytest.raises(ValueError, match="method identity"):
+        register_product_frequencies(run=AnalysisRun.objects.get(), store=store)
+    write.assert_not_called()
+    assert not DataAsset.objects.filter(kind=FREQUENCY_EVIDENCE_KIND).exists()
+
+
+@pytest.mark.parametrize(
+    ("producer", "reader", "method", "above"),
+    ((DARWIN_UPPER, GLIBC_UPPER, DARWIN_METHOD, 0), (GLIBC_UPPER, DARWIN_UPPER, GLIBC_METHOD, 1)),
+)
+def test_cross_libm_registration_read_retry_and_exact_replay(
+    source_demo, monkeypatch, client, producer, reader, method, above
+):
+    user, store = source_demo
+    run = AnalysisRun.objects.get(target_date=research_product_demo.END_DATE)
+    simulate = evidence.simulate_fhs_terminal_logs
+
+    def with_boundary(*args, **kwargs):
+        terminals = simulate(*args, **kwargs)
+        # Replace only the 6m maximum, beyond every frozen quantile. This
+        # exact tie on Darwin is above the glibc boundary by one ULP.
+        for series in (terminals.with_drift, terminals.zero_drift):
+            values = series[0]
+            assert values.max() < GLIBC_UPPER
+            values[values.argmax()] = DARWIN_UPPER
+        return terminals
+
+    simulated = Mock(side_effect=with_boundary)
+    monkeypatch.setattr(evidence, "simulate_fhs_terminal_logs", simulated)
+    monkeypatch.setattr(frequencies, "FLAT_UPPER_LOG_THRESHOLD", producer)
+    asset = register_product_frequencies(run=run, store=store)
+    payload = store.read_bytes(asset.relative_path)
+    document = json.loads(payload)
+    assert asset.metadata["method_identity_sha256"] == document["method_identity_sha256"] == method
+    for listing in document["rows"]:
+        for row in listing["horizons"]:
+            assert row["method_identity_sha256"] == method
+            if row["horizon"] == "6m":
+                assert row["counts"]["above_20"] == row["zero_drift_counts"]["above_20"] == above
+
+    simulated.reset_mock()
+    monkeypatch.setattr(frequencies, "FLAT_UPPER_LOG_THRESHOLD", reader)
+    native = frequencies.method_identity_sha256()
+    assert native != method
+    write = Mock(side_effect=AssertionError("A registered report must not be rewritten"))
+    monkeypatch.setattr(store, "write_bytes", write)
+    original_assets = set(DataAsset.objects.values_list("id", "sha256"))
+    assert register_product_frequencies(run=run, store=store).pk == asset.pk
+    assert evidence.verified_registered_frequency_asset(run=run, store=store) == asset
+    result = read_registered_product_frequencies(
+        user=user, run=run, store=store, decision_time=asset.available_at
+    )
+    assert result.available and len(result.frequencies) == 12
+    client.force_login(user)
+    detail = client.get(reverse("stock-detail", args=[result.frequencies[0].listing_id]))
+    assert detail.status_code == 200
+    assert f"Above +20% (R &gt; +20%): {above} of 8,192 paths" in detail.content.decode()
+    simulated.assert_not_called()
+
+    verify_registered_product_frequencies(run=run, store=store)
+    assert simulated.call_count == len(document["rows"]) == 3
+    assert frequencies.method_identity_sha256() == native
+    assert set(DataAsset.objects.values_list("id", "sha256")) == original_assets
+    assert store.read_bytes(asset.relative_path) == payload
+    write.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "fault", ("unknown", "malformed", "metadata", "row", "duplicate", "ledger", "config")
+)
+def test_cross_libm_rejects_forged_bindings_even_with_recomputed_checksums(source_demo, fault):
+    user, store = source_demo
+    run = AnalysisRun.objects.get()
+    logical = _logical_document(run, store)
+    native = frequencies.method_identity_sha256()
+    other = GLIBC_METHOD if native == DARWIN_METHOD else DARWIN_METHOD
+    method = other
+    if fault == "unknown":
+        # Genuine method payload, but using the next larger (+0x...678) boundary.
+        method = "6687d0ee452fd6b80a0954e9424e8d398303539ef66c94b7ff4f4ccb98b0fb2b"
+    elif fault == "malformed":
+        method = [other]
+    logical["method_identity_sha256"] = method
+    for listing in logical["rows"]:
+        for row in listing["horizons"]:
+            row["method_identity_sha256"] = method
+    last = logical["rows"][-1]["horizons"][-1]
+    if fault == "row":
+        last["method_identity_sha256"] = native
+    elif fault == "ledger":
+        last["ledger_returns"]["median"] = "999.0000"
+    elif fault == "config":
+        last["effective_config_hash"] = "0" * 64
+    _plant_report(
+        run,
+        store,
+        logical,
+        metadata_changes={"method_identity_sha256": native if fault == "metadata" else method},
+        duplicate_method=native if fault == "duplicate" else None,
+    )
+    _assert_report_rejected(user, run, store)
+    with pytest.raises(ValueError):
+        register_product_frequencies(run=run, store=store)
 
 
 def test_frequency_document_loads_frozen_horizons_once_per_read(registered_demo, monkeypatch):
@@ -396,20 +521,29 @@ def test_reader_rejects_noninteger_frequency_counts(value) -> None:
         )
 
 
-def test_same_quantile_count_forgery_requires_real_offline_rederivation(source_demo) -> None:
+@pytest.mark.parametrize(
+    ("group", "foreign"), (("counts", False), ("counts", True), ("zero_drift_counts", True))
+)
+def test_same_quantile_count_forgery_requires_real_offline_rederivation(
+    source_demo, group, foreign
+) -> None:
     user, store = source_demo
     run = AnalysisRun.objects.get()
-    logical = _logical_document(run, store)
+    native = frequencies.method_identity_sha256()
+    method = native
+    if foreign:
+        method = GLIBC_METHOD if native == DARWIN_METHOD else DARWIN_METHOD
+    logical = _logical_document(run, store, thresholds=frequencies.thresholds_for_method(method))
     row = next(
         row
         for listing in logical["rows"]
         for row in listing["horizons"]
-        if row["counts"]["flat_to_20"] > 0
+        if row[group]["flat_to_20"] > 0
     )
     projection = deepcopy(row["projection"])
-    row["counts"]["loss"] += 1
-    row["counts"]["flat_to_20"] -= 1
-    _plant_report(run, store, logical)
+    row[group]["loss"] += 1
+    row[group]["flat_to_20"] -= 1
+    _plant_report(run, store, logical, metadata_changes={"method_identity_sha256": method})
     assert row["projection"] == projection
     # Structural GET validation is not falsely described as semantic authentication.
     assert read_registered_product_frequencies(
