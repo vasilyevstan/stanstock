@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from threading import Barrier, Lock
@@ -22,6 +23,7 @@ from django.utils import timezone
 from exchange_calendars import get_calendar
 
 from interval_calibration_documents import build_interval_calibration_document
+from stanstock.core import jobs as core_jobs
 from stanstock.core.models import JobRun
 from stanstock.data.assets import AssetStore, asset_ref_for
 from stanstock.data.models import DataAsset
@@ -1404,6 +1406,35 @@ def test_other_owners_study_cannot_be_bound_to_declaration(prepared_shadow):
             copied, document=document, user=user, store=store, require_witness=False
         )
     assert wrong_study.value.code == "interval_shadow_source_study_unverified"
+
+
+def test_declaration_reacquires_target_lock_for_final_witness(prepared_shadow, monkeypatch):
+    user, store, *_ = prepared_shadow
+    real_lock = core_jobs._target_lock
+    real_witness = shadow._witness
+    events: list[str] = []
+
+    @contextmanager
+    def observed_lock(target_key):
+        assert not events or events[-1] == "released", "nested target lock"
+        with real_lock(target_key):
+            events.append(target_key)
+            yield
+        events.append("released")
+
+    def observed_witness(*args, **kwargs):
+        events.append("witness")
+        return real_witness(*args, **kwargs)
+
+    monkeypatch.setattr(core_jobs, "_target_lock", observed_lock)
+    monkeypatch.setattr(shadow, "_witness", observed_witness)
+
+    for status in (JobRun.Status.SUCCESS, JobRun.Status.SKIPPED):
+        events.clear()
+        shadow.declare_interval_shadow(user=user, store=store)
+        run = JobRun.objects.get(job_name__startswith=shadow.DECLARE_JOB, status=status)
+        key = f"{run.job_name}:{run.region}:{run.target_date.isoformat()}"
+        assert events == [key, "released", key, "witness", "released"]
 
 
 def test_concurrent_declaration_has_one_asset_and_one_success(prepared_shadow):

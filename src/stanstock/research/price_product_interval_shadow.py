@@ -22,7 +22,7 @@ from django.db import IntegrityError, transaction
 from django.utils import timezone
 from exchange_calendars import get_calendar  # type: ignore[import-untyped]
 
-from stanstock.core.jobs import JobExecutionResult, execute_target_job
+from stanstock.core.jobs import JobExecutionResult, execute_target_job, target_job_lock
 from stanstock.core.models import JobRun
 from stanstock.core.revision import clean_git_revision
 from stanstock.core.verification_types import AssetRef, RefreshVerificationError
@@ -427,14 +427,17 @@ def declare_interval_shadow(*, user: ProductUser, store: AssetStore | None = Non
         asset, _document = recovered
     else:
         raise IntervalShadowError("interval_shadow_publication_unverified")
-    _verify_declaration(
-        asset,
-        user=user,
-        store=store,
-        expected_identity=identity,
-        require_witness=True,
-        expected_job_name=job_name,
-    )
+    # execute_target_job released this lock. Serialize the witness read with
+    # any concurrent caller recording a skipped attempt for the same target.
+    with target_job_lock(job_name=job_name, region=_REGION, target_date=_COORDINATION_DATE):
+        _verify_declaration(
+            asset,
+            user=user,
+            store=store,
+            expected_identity=identity,
+            require_witness=True,
+            expected_job_name=job_name,
+        )
     return asset
 
 
