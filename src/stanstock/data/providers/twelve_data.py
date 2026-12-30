@@ -329,13 +329,12 @@ def fetch_stock_catalog(
     exchange: str,
     country: str = "United States",
     instrument_type: str = "Common Stock",
-    outputsize: int = MAX_OUTPUT_SIZE,
     required_symbols: Collection[str] | None = None,
     api_key: str | None = None,
     allow_demo: bool = False,
     user_agent: str = DEFAULT_USER_AGENT,
 ) -> StockCatalog:
-    """Fetch one official stock-reference catalog slice.
+    """Fetch the full filtered catalog in one request by omitting ``outputsize``.
 
     When ``required_symbols`` is provided, only those rows are normalized.
     The complete provider response remains available in ``raw_bytes``.
@@ -343,8 +342,6 @@ def fetch_stock_catalog(
     normalized_exchange = exchange.strip().upper()
     if not normalized_exchange:
         raise ValueError("exchange is required")
-    if not 1 <= outputsize <= MAX_OUTPUT_SIZE:
-        raise ValueError(f"outputsize must be between 1 and {MAX_OUTPUT_SIZE}")
     key = resolve_api_key(api_key, allow_demo=allow_demo)
     result = fetch(
         STOCKS_URL,
@@ -352,7 +349,6 @@ def fetch_stock_catalog(
             "exchange": normalized_exchange,
             "country": country,
             "type": instrument_type,
-            "outputsize": outputsize,
             "show_plan": "true",
             "format": "JSON",
         },

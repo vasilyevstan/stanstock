@@ -741,6 +741,32 @@ def test_parses_us_stock_reference_catalog(
     assert persisted_count == catalog.count
 
 
+def test_fetch_stock_catalog_requests_full_exchange_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    rows = [{"symbol": f"OTHER{i}"} for i in range(1_000)] + VALID_CATALOG["data"]
+    payload = {**VALID_CATALOG, "data": rows, "count": len(rows)}
+    response = _result(payload, url=twelve_data.STOCKS_URL)
+    fetch = Mock(return_value=response)
+    monkeypatch.setattr(twelve_data, "fetch", fetch)
+
+    catalog = twelve_data.fetch_stock_catalog(
+        exchange="nasdaq", required_symbols={"AAPL"}, api_key="test-key"
+    )
+
+    fetch.assert_called_once()
+    assert fetch.call_args.args == ("https://api.twelvedata.com/stocks",)
+    assert fetch.call_args.kwargs["params"] == {
+        "exchange": "NASDAQ",
+        "country": "United States",
+        "type": "Common Stock",
+        "show_plan": "true",
+        "format": "JSON",
+    }
+    assert fetch.call_args.kwargs["headers"]["Authorization"] == "apikey test-key"
+    assert [ref.symbol for ref in catalog.references] == ["AAPL"]
+    assert catalog.count == 1_001
+    assert catalog.raw_bytes == response.content
+
+
 def test_catalog_filter_ignores_malformed_unrequested_rows(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
