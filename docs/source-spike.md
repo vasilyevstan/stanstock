@@ -48,6 +48,11 @@ The reviewed path uses official catalog and daily time-series endpoints.
 Authentication is sent in a header; keys do not belong in URLs, command
 arguments, reports, metadata, logs, or the database.
 
+Request the [full filtered stock catalog](https://twelvedata.com/docs/llms/asset-catalogs/stocks-list.md)
+once per exchange without `page` or `outputsize`. The `/stocks` page limit
+is 1,000 records: requesting the time-series limit of 5,000 fails, while
+requesting just the first 1,000 can omit required symbols.
+
 Product scope:
 
 - unchanged curated 100-name US core;
